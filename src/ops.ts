@@ -18,7 +18,7 @@
 
 import { CookieMunchApiError, type CookieMunchClient, type DsarExecutor } from '@cookiemunch/sdk';
 import type { CliIo } from './cli.js';
-import { diffJson, formatChanges, notKept, type Change, type Json } from './diff.js';
+import { diffJson, formatChanges, notKept, withoutReadOnly, type Change, type Json } from './diff.js';
 
 export interface OpsHelpers {
   requireSite(): string;
@@ -92,13 +92,17 @@ export async function cookiesFileCommand(sub: 'diff' | 'push', io: CliIo, client
 // ---- executors pull|diff|push <file> (CMU-D11) ----
 
 /** What a file holds for a connection: everything that is not a secret, an id the server assigns, or state. */
-const EXECUTOR_FIELDS = ['system', 'baseUrl', 'profile', 'auto', 'subjectNote', 'cbid', 'runAfter', 'preset', 'presetVersion', 'presetParams'] as const;
+const EXECUTOR_FIELDS = ['system', 'label', 'baseUrl', 'profile', 'auto', 'requireApproval', 'approvalExcept', 'subjectNote', 'cbid', 'runAfter', 'preset', 'presetVersion', 'presetParams'] as const;
+/** Pulled files carry this beside `auto`, which reads as "erasures run unattended" and does not mean that. */
+export const AUTO_NOTE = 'auto: true opens this system\'s task when a case reaches fulfilment. It never skips approval: with requireApproval true, its erasures still wait for approveTask.';
 function executorFileView(e: DsarExecutor): Record<string, Json> {
   const out: Record<string, Json> = { id: e.id };
   for (const k of EXECUTOR_FIELDS) {
     const v = (e as unknown as Record<string, unknown>)[k];
     if (v !== undefined) out[k] = v as Json;
   }
+  // The API leaves requireApproval out when it is off: say false, so a file that states it shows no drift.
+  out.requireApproval = e.requireApproval === true;
   // CM-20: a minted key reads back as the file says it: mintFrom, and the account it was minted for.
   const mint = (e as unknown as { mint?: { partner: string; externalId?: string } }).mint;
   if (mint) { out.mintFrom = mint.partner; if (mint.externalId) out.externalId = mint.externalId; }
@@ -155,6 +159,8 @@ function executorWant(w: Record<string, Json>): Record<string, Json> {
  */
 function executorHave(have: Record<string, Json>, want: Record<string, Json>): Record<string, Json> {
   const out: Record<string, Json> = { ...have };
+  // Served only while requireApproval is on: none is the same as an empty list.
+  if (Array.isArray(want.approvalExcept) && have.approvalExcept === undefined) out.approvalExcept = [];
   const live = plain(have.presetParams) ? have.presetParams : {};
   if (plain(want.params)) out.params = Object.fromEntries(Object.keys(want.params).map((k) => [k, (live as Record<string, Json>)[k] ?? null]));
   // A key minted before mints recorded the account names none: nothing to compare against.
@@ -181,7 +187,8 @@ function missingExecutorKeys(creating: Array<Record<string, Json>>, fallback: st
 export async function executorsFileCommand(sub: 'pull' | 'diff' | 'push', io: CliIo, client: CookieMunchClient, h: OpsHelpers): Promise<number> {
   const current = (await client.fulfillment.executors()).map(executorFileView);
   if (sub === 'pull') {
-    const text = `${JSON.stringify({ executors: current }, null, 2)}\n`;
+    // `_auto` is a comment (prepareFile drops `_` keys), so the file reads right and still pushes unchanged.
+    const text = `${JSON.stringify({ executors: current.map((c) => ({ ...c, _auto: AUTO_NOTE })) }, null, 2)}\n`;
     const path = str(h, 'out') ?? h.positional[2];
     if (path) { await io.writeFile(path, text); io.stderr(`Wrote ${current.length} connection(s) to ${path} (no secrets).\n`); } else io.stdout(text);
     return 0;
@@ -744,7 +751,9 @@ export async function bundleCommand(sub: 'plan' | 'apply', io: CliIo, client: Co
     ];
     plans.push({ part: 'mailProvider', changes: detail.length, detail, apply: async () => {
       const s = await client.org.mailProvider.set({ ...want, ...(secret ? { secret } : {}) } as never);
-      return `mail provider ${s.provider ?? ''} saved${s.note ? `: ${s.note}` : ''}`;
+      // SlideCold #4: a provider sends no codes until a test passes, so apply runs it rather than leaving a second step.
+      const t = await client.org.mailProvider.test().catch((e: unknown) => ({ ok: false, sentTo: '', error: (e as Error).message }));
+      return `mail provider ${s.provider ?? ''} saved${s.note ? `: ${s.note}` : ''}; ${t.ok ? `test mail sent to ${t.sentTo}, verification codes can go out` : `test failed (${t.error ?? 'no reason given'}): no codes go out until POST /v1/org/mail-provider/test passes`}`;
     } });
   }
   if (b.executors) {
@@ -1065,6 +1074,26 @@ export async function executorActivateCommand(io: CliIo, client: CookieMunchClie
 
 const HOSTNAME = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
 
+/** What a site holds now, in the file's words: its config, its own cookie rows, its presets and its connections. */
+async function storedBundle(client: CookieMunchClient, cbid: string, io: CliIo): Promise<Record<string, Json>> {
+  const [config, cookies, presets, executors] = await Promise.all([
+    client.sites.getConfig(cbid), client.sites.cookies(cbid), client.sites.cookiePresets(cbid), client.fulfillment.executors(),
+  ]);
+  // Preset rows come back with their preset; only the site's own rows are the file's to declare.
+  const own = (cookies.declared ?? []).filter((c) => c.source !== 'import' && !c.vendor)
+    .map(({ updatedAt: _u, source: _s, vendor: _v, shadows: _h, machinePurposes: _m, ...row }) => row);
+  const applied = (presets.presets ?? []).filter((p) => p.applied);
+  // The API does not serve the params a preset was applied with, so one that needs them is left to add by hand.
+  const needParams = applied.filter((p) => p.custom || p.params.some((x) => x.required));
+  if (needParams.length) io.stderr(`Not written (they need params the API does not read back): presets ${needParams.map((p) => p.vendor).join(', ')}. Add them to the file by hand.\n`);
+  return {
+    config: withoutReadOnly(config as unknown as Record<string, unknown>) as Json,
+    presets: applied.filter((p) => !needParams.includes(p)).map((p) => ({ vendor: p.vendor })),
+    cookies: own as unknown as Json,
+    executors: executors.filter((e) => (e as { cbid?: string }).cbid === cbid).map((e) => ({ ...executorFileView(e), _auto: AUTO_NOTE })),
+  };
+}
+
 export async function initCommand(io: CliIo, client: CookieMunchClient, h: OpsHelpers): Promise<number> {
   const out = str(h, 'out') ?? 'cookiemunch.json';
   const domain = str(h, 'domain');
@@ -1105,7 +1134,15 @@ export async function initCommand(io: CliIo, client: CookieMunchClient, h: OpsHe
   }
   if (existing) io.stderr(`${domain} is already site ${existing.cbid}: using it.\n`);
   const cbid = given ?? existing?.cbid ?? (dry ? '<new site>' : (await client.sites.create({ domain: domain! } as never)).cbid);
-  const file = `${JSON.stringify({ $schema: CONFIG_SCHEMA_URL, site: { cbid }, presets: [], cookies: [], executors: [] }, null, 2)}\n`;
+  // SlideCold #2: a site that already exists is written as it is stored, so the first `plan` is a no-op.
+  // Unreadable (a narrow key): the site alone, so plan skips the parts rather than proposing to empty them.
+  const stored = !(given || existing) ? { presets: [], cookies: [], executors: [] }
+    : onDisk !== null || dry ? {}
+    : await storedBundle(client, cbid, io).catch((e: unknown) => {
+      io.stderr(`Could not read ${cbid}'s stored setup (${(e as Error).message}): writing the site alone. Add parts with cookiemunch config pull --site ${cbid} and cookiemunch executors pull.\n`);
+      return {};
+    });
+  const file = `${JSON.stringify({ $schema: CONFIG_SCHEMA_URL, site: { cbid }, ...stored }, null, 2)}\n`;
   if (onDisk !== null) io.stderr(`${out} already exists: left as it is.\n`);
   else if (dry) io.stderr(`Would write ${out}.\n`);
   else {
@@ -1130,7 +1167,10 @@ Gate code on consent: hasConsent('statistics'), onConsentChange(fn).
 Add a footer link that calls CookieMunch.showSettings().
 Print your Content-Security-Policy rows with: cookiemunch csp
 `);
-  io.stdout(`Then:
+  io.stdout(`Rights requests verify by email code once your mail provider sends: add to ${out}
+  "mailProvider": { "provider": "brevo", "fromEmail": "privacy@your-domain", "secretEnv": "MAIL_API_KEY" }
+  (apply saves it and sends the test; providers: brevo, sendgrid, postmark, resend, ses, smtp)
+Then:
   cookiemunch plan ${out}
   cookiemunch apply ${out}
   cookiemunch doctor --site ${cbid} --fix-plan

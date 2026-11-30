@@ -2,6 +2,13 @@
 
 Every published release, newest first. Dates are the day the version was cut.
 
+## 0.30.0 (2026-11-29)
+
+- Fixed: `plan` and `executors pull` read back `label`, `requireApproval` and `approvalExcept`, so an applied file no longer shows them as drift on every run. Pulled connections carry an `_auto` comment saying what `auto` means.
+- Changed: `init` on an existing site writes what it stores (config, own cookie rows, presets, connections), so the first `plan` is a no-op.
+- Changed: `apply` sends the mail provider's test right after saving it, and `init` prints the `mailProvider` part to add.
+- Added: the `google-analytics`, `meta-pixel` and `linkedin-insight` presets (SlideCold).
+
 ## 0.29.0 (2026-11-25)
 
 - Added: `site tenants list|get|create|update|delete|import`. `import` sends a JSON list 100 at a time and can be run again to resume; `delete` needs `--yes` or `--dry-run`.

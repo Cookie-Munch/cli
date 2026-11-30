@@ -56,7 +56,7 @@ describe('executors pull|diff|push (CMU-D11)', () => {
     const h = harness({ respond });
     expect(await run(['executors', 'pull', 'ex.json'], h.io)).toBe(0);
     const pulled = JSON.parse(h.written['ex.json']!);
-    expect(pulled).toEqual({ executors: [{ id: 'ex1', system: 'crm', baseUrl: 'https://crm.example', profile: { a: 1 }, auto: true }] });
+    expect(pulled).toEqual({ executors: [{ id: 'ex1', system: 'crm', baseUrl: 'https://crm.example', profile: { a: 1 }, auto: true, requireApproval: false, _auto: expect.stringMatching(/never skips approval/) }] });
   });
 
   it('refuses a file carrying a secret; a new connection takes its key from --secret-env', async () => {
@@ -174,6 +174,28 @@ describe('plan|apply cookiemunch.json (CMU-D12)', () => {
     expect(h.out()).not.toContain('other-site');
   });
 
+  it('plan reads back label, requireApproval and approvalExcept, so an applied file shows no drift (SlideCold #1)', async () => {
+    const f = JSON.stringify({ site: { cbid: 'acme' }, executors: [
+      { system: 'shop', label: 'SlideCold', requireApproval: true, approvalExcept: ['account_deletion'], baseUrl: 'https://shop.example', cbid: 'acme' },
+      { system: 'crm', requireApproval: false, approvalExcept: [], baseUrl: 'https://crm.example', cbid: 'acme' },
+    ] });
+    // As the API serves them: requireApproval and approvalExcept are left out when approval is off.
+    const live = [
+      { id: 'e1', system: 'shop', label: 'SlideCold', requireApproval: true, approvalExcept: ['account_deletion'], baseUrl: 'https://shop.example', cbid: 'acme', auto: true },
+      { id: 'e2', system: 'crm', baseUrl: 'https://crm.example', cbid: 'acme', auto: true },
+    ];
+    const r = (c: Call) => (c.url.endsWith('/v1/dsar/executors') && c.method === 'GET' ? { status: 200, body: live } : respond(c));
+    const h = harness({ files: { 'f.json': f }, respond: r });
+    expect(await run(['plan', 'f.json', '--exit-code'], h.io)).toBe(0);
+    expect(h.out()).toContain('executors (shop, crm): No changes');
+    const p = harness({ respond: r });
+    expect(await run(['executors', 'pull'], p.io)).toBe(0);
+    const pulled = JSON.parse(p.out()).executors;
+    expect(pulled[0]).toMatchObject({ label: 'SlideCold', requireApproval: true, approvalExcept: ['account_deletion'] });
+    expect(pulled[1].requireApproval).toBe(false);
+    expect(pulled[0]._auto).toMatch(/never skips approval/);
+  });
+
   it('plan reports a config field the server\'s dry run does not keep, instead of No changes', async () => {
     const b = JSON.stringify({ site: { cbid: 'acme' }, config: { consent: { identifyIssuers: [{ issuer: 'https://forumulate.com', jwksUrl: 'https://forumulate.com/k' }] } } });
     const h = harness({ files: { 'b.json': b }, respond: (c) => (c.url.includes('/config') ? { status: 200, body: { dryRun: true, diff: [], config: { cbid: 'acme', consent: { version: 1 } } } } : respond(c)) });
@@ -284,6 +306,9 @@ describe('plan|apply: rights settings and mail in the file (CM-14)', () => {
     expect(put('/v1/sites/acme/dsar-settings')).toEqual({ graceDays: 14 });
     expect(put('/v1/org/mail-provider')).toEqual({ provider: 'postmark', fromEmail: 'privacy@acme.example', secret: mailKey });
     expect(h.err()).toContain('send a test first');
+    // SlideCold #4: apply runs the test the provider needs, and says when it did not pass.
+    expect(h.calls.some((c) => c.method === 'POST' && c.url.endsWith('/v1/org/mail-provider/test'))).toBe(true);
+    expect(h.err()).toMatch(/test failed .*no codes go out/);
   });
 
   it('an unset secretEnv, or a secret in the file, stops the run before anything is sent', async () => {
@@ -469,6 +494,32 @@ describe('init and doctor --fix-plan', () => {
     expect(await run(['init', '--site', 'c1'], h.io)).toBe(0);
     expect(JSON.parse(h.written['cookiemunch.json']!).site.cbid).toBe('c1');
     expect(h.out()).toMatch(/CookieMunchScript cbid="c1"/);
+  });
+
+  it('init on an existing site writes what it stores, so the first plan changes nothing (SlideCold #2)', async () => {
+    const respond = (c: Call) => {
+      if (c.url.endsWith('/v1/sites/c1/config') && c.method === 'GET') return { status: 200, body: { cbid: 'c1', defaultMode: 'opt-in', ver: 4 } };
+      if (c.url.endsWith('/v1/sites/c1/cookies') && c.method === 'GET') return { status: 200, body: { updatedAt: 1, cookies: [], declared: [
+        { name: 'sid', category: 'necessary', purpose: 'Session', updatedAt: 1 },
+        { name: '_ga', category: 'statistics', purpose: 'GA', updatedAt: 1, source: 'import', vendor: 'google-analytics' },
+      ] } };
+      if (c.url.endsWith('/v1/sites/c1/cookies/presets')) return { status: 200, body: { presets: [
+        { vendor: 'google-analytics', params: [], applied: true, declared: ['_ga'] },
+        { vendor: 'custom-x', custom: true, params: [], applied: true, declared: [] },
+        { vendor: 'stripe', params: [], applied: false, declared: [] },
+      ] } };
+      if (c.url.endsWith('/v1/dsar/executors')) return { status: 200, body: [{ id: 'e1', system: 'shop', cbid: 'c1', label: 'S', requireApproval: true, auto: true }, { id: 'e2', system: 'x', cbid: 'other' }] };
+      return undefined;
+    };
+    const h = harness({ respond });
+    expect(await run(['init', '--site', 'c1'], h.io)).toBe(0);
+    const f = JSON.parse(h.written['cookiemunch.json']!);
+    expect(f.config.defaultMode).toBe('opt-in');
+    expect(f.cookies).toEqual([{ name: 'sid', category: 'necessary', purpose: 'Session' }]);
+    expect(f.presets).toEqual([{ vendor: 'google-analytics' }]);
+    expect(f.executors.map((e: { system: string }) => e.system)).toEqual(['shop']);
+    expect(f.executors[0]).toMatchObject({ label: 'S', requireApproval: true });
+    expect(h.err()).toMatch(/custom-x/);
   });
 
   it('--fix-plan lists the open steps in order', async () => {
